@@ -246,7 +246,8 @@ def run_blocking(fn, *args):
 #   key_hash — PBKDF2-HMAC-SHA256 (600k iters). Stable row identifier used by
 #              the admin API and usage_log; computed rarely (key creation,
 #              admin lookups, one-time legacy backfill).
-#   key_fast — HMAC-SHA256 with a fixed domain-separation key. Used for the
+#   key_fast — HMAC-SHA512 with a fixed domain-separation key (256-bit
+#              preimage margin even against Grover-style quantum search). Used for the
 #              per-request lookup so authentication costs microseconds instead
 #              of ~90 ms of CPU. Server-generated keys carry 256 bits of
 #              entropy and admin-supplied keys must be >= 32 chars, so a slow
@@ -264,7 +265,7 @@ def run_blocking(fn, *args):
 # If the DB source can't be read, the previous key set is kept; if it has
 # never been read successfully, auth fails CLOSED (all requests rejected).
 # ---------------------------------------------------------------------------
-_FAST_KEY = b"aicore-proxy/api-key/lookup-v1"
+_FAST_KEY = b"aicore-proxy/api-key/lookup-v2"
 _PBKDF2_SALT = b"aicore-proxy/api-key"
 _PBKDF2_ITERS = 600_000
 
@@ -293,7 +294,7 @@ def fast_key_digest(key):
     '' for empty input."""
     if not key:
         return ""
-    return hmac.new(_FAST_KEY, key.encode("utf-8"), hashlib.sha256).hexdigest()
+    return hmac.new(_FAST_KEY, key.encode("utf-8"), hashlib.sha512).hexdigest()
 
 
 def _pbkdf2(key):
