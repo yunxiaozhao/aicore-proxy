@@ -19,13 +19,21 @@ services:
       - VERBOSE=false
       # Optional: API key auth (comma-separated, or use config file instead)
       # - API_KEYS=sk-key1,sk-key2
-      # Optional: enable per-key usage statistics with SQLite
+      # Optional: reject everything when no keys are configured (fail closed)
+      # - REQUIRE_AUTH=true
+      # Optional: enable per-key usage statistics with SQLite (+ admin API)
       # - ENABLE_STATS=true
+      # - ADMIN_TOKEN=<long-random-string>
+      # - STATS_RETENTION_DAYS=365
+      # Optional: if streams arrive in one burst behind a corporate proxy
+      # - SSE_INITIAL_PADDING=4096
     volumes:
       # Optional: config file, API keys, and SQLite data (hot-reloaded)
       - ./aicore-proxy:/etc/aicore-proxy
+      # Local time zone for day/hour grouping in /admin/usage
+      - /etc/localtime:/etc/localtime:ro
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:6655/health')"]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:6655/health', timeout=5)"]
       interval: 30s
       timeout: 10s
       retries: 3

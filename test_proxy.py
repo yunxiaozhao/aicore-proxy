@@ -1,6 +1,7 @@
 """Unit tests for aicore-proxy — load balancing, body adaptation, SSE injection, auth, and stats."""
 
 import json
+import sqlite3
 import os
 import threading
 import time
@@ -17,6 +18,11 @@ import pytest
 import config
 import proxy
 import app as app_module
+
+# Never start the real background token refresher during tests.
+proxy._refresh_started = True
+
+_TEST_IDENT = {"key_hash": "h" * 64, "key_prefix": "sk-test", "name": "test", "source": "test"}
 
 
 # ---------------------------------------------------------------------------
@@ -480,7 +486,7 @@ class TestMessagesEndpoint:
             assert resp.status_code == 400
 
     @patch("app.auth_enabled", return_value=True)
-    @patch("app.validate_api_key", return_value=False)
+    @patch("app.authenticate_api_key", return_value=None)
     def test_auth_rejects_invalid_key(self, mock_validate, mock_auth, client):
         resp = client.post("/v1/messages", json={"messages": []},
                            headers={"x-api-key": "bad-key"})
@@ -489,7 +495,7 @@ class TestMessagesEndpoint:
     @patch("app.get_token", return_value="fake-token")
     @patch("proxy._api_session")
     @patch("app.auth_enabled", return_value=True)
-    @patch("app.validate_api_key", return_value=True)
+    @patch("app.authenticate_api_key", return_value=_TEST_IDENT)
     def test_auth_accepts_valid_key(self, mock_validate, mock_auth, mock_session, mock_token, client):
         mock_resp = MagicMock()
         mock_resp.status_code = 200
@@ -506,7 +512,7 @@ class TestMessagesEndpoint:
     @patch("app.get_token", return_value="fake-token")
     @patch("proxy._api_session")
     @patch("app.auth_enabled", return_value=True)
-    @patch("app.validate_api_key", return_value=True)
+    @patch("app.authenticate_api_key", return_value=_TEST_IDENT)
     def test_auth_via_bearer_header(self, mock_validate, mock_auth, mock_session, mock_token, client):
         mock_resp = MagicMock()
         mock_resp.status_code = 200
@@ -858,13 +864,13 @@ class TestModelsEndpoint:
         assert data["error"]["type"] == "not_found_error"
 
     @patch("app.auth_enabled", return_value=True)
-    @patch("app.validate_api_key", return_value=False)
+    @patch("app.authenticate_api_key", return_value=None)
     def test_list_rejects_invalid_key(self, mock_validate, mock_auth, client):
         resp = client.get("/v1/models", headers={"x-api-key": "bad"})
         assert resp.status_code == 401
 
     @patch("app.auth_enabled", return_value=True)
-    @patch("app.validate_api_key", return_value=True)
+    @patch("app.authenticate_api_key", return_value=_TEST_IDENT)
     def test_list_accepts_valid_key(self, mock_validate, mock_auth, client):
         self._preload_cache(["claude-opus-5-5"])
         resp = client.get("/v1/models", headers={"x-api-key": "good"})
@@ -1008,7 +1014,7 @@ class TestCountTokensEndpoint:
         assert data["error"]["type"] == "invalid_request_error"
 
     @patch("app.auth_enabled", return_value=True)
-    @patch("app.validate_api_key", return_value=False)
+    @patch("app.authenticate_api_key", return_value=None)
     def test_rejects_invalid_key(self, mock_validate, mock_auth, client):
         resp = client.post("/v1/messages/count_tokens",
                            json={"messages": []}, headers={"x-api-key": "bad"})
@@ -1043,3 +1049,347 @@ class TestCountTokensEndpoint:
         })
         for dep_id in proxy._deployment_active:
             assert proxy._deployment_active[dep_id] == 0
+
+
+# ---------------------------------------------------------------------------
+# Security hardening
+# ---------------------------------------------------------------------------
+
+def _reset_key_state():
+    with config._api_keys_lock:
+        config._fast_index = {}
+        config._legacy_index = {}
+        config._api_key_hashes = set()
+        config._api_keys_last_refresh = 0
+    app_module._auth_failures.clear()
+
+
+class TestFastKeyAuth:
+    def setup_method(self):
+        _reset_key_state()
+
+    def teardown_method(self):
+        _reset_key_state()
+
+    def test_unknown_key_rejected_without_pbkdf2(self):
+        """A bogus key must be rejected without running the slow KDF (DoS vector)."""
+        with patch.dict(os.environ, {"API_KEYS": "sk-good-key"}, clear=False):
+            with patch("config._load_config_file", return_value={}):
+                assert config.validate_api_key("sk-good-key")
+                with patch("config._pbkdf2", side_effect=AssertionError("slow path used")):
+                    t = time.time()
+                    for i in range(50):
+                        assert not config.validate_api_key(f"sk-bogus-{i}")
+                    assert time.time() - t < 0.5
+
+    def test_valid_key_lookup_is_fast(self):
+        with patch.dict(os.environ, {"API_KEYS": "sk-good-key"}, clear=False):
+            with patch("config._load_config_file", return_value={}):
+                config.validate_api_key("sk-good-key")  # warm
+                with patch("config._pbkdf2", side_effect=AssertionError("slow path used")):
+                    t = time.time()
+                    for _ in range(100):
+                        assert config.validate_api_key("sk-good-key")
+                    assert time.time() - t < 0.5
+
+    def test_legacy_db_key_verified_and_backfilled(self, tmp_path):
+        """DB rows without key_fast (created before v3) still authenticate once
+        via PBKDF2, then get key_fast back-filled."""
+        conn = config.init_db(str(tmp_path / "t.db"))
+        conn.execute("INSERT INTO api_keys (key_hash, key_prefix, name) VALUES (?, ?, ?)",
+                     (config._pbkdf2("sk-legacy-key"), "sk-legacy-ke…", "legacy"))
+        conn.commit()
+        with patch.object(config, "_db", conn), patch.object(config, "ENABLE_STATS", True), \
+                patch.object(config, "_db_keys_ok", None), \
+                patch.dict(os.environ, {"API_KEYS": ""}, clear=False), \
+                patch("config._load_config_file", return_value={}):
+            ident = config.authenticate_api_key("sk-legacy-key")
+            assert ident and ident["name"] == "legacy"
+            row = conn.execute("SELECT key_fast FROM api_keys").fetchone()
+            assert row[0] == config.fast_key_digest("sk-legacy-key")
+            # Next lookup must not need PBKDF2.
+            with patch("config._pbkdf2", side_effect=AssertionError("slow path used")):
+                assert config.authenticate_api_key("sk-legacy-key")
+            assert config.authenticate_api_key("sk-wrong") is None
+
+
+class TestFailClosed:
+    def setup_method(self):
+        _reset_key_state()
+
+    def teardown_method(self):
+        _reset_key_state()
+
+    def test_db_never_readable_fails_closed(self):
+        broken = MagicMock()
+        broken.execute.side_effect = sqlite3.OperationalError("disk I/O error")
+        with patch.object(config, "_db", broken), patch.object(config, "ENABLE_STATS", True), \
+                patch.object(config, "_db_keys_ok", None), \
+                patch.dict(os.environ, {"API_KEYS": ""}, clear=False), \
+                patch("config._load_config_file", return_value={}):
+            assert config.auth_enabled()          # must NOT open up
+            assert not config.validate_api_key("anything")
+
+    def test_db_error_after_success_keeps_previous_keys(self, tmp_path):
+        conn = config.init_db(str(tmp_path / "t.db"))
+        conn.execute("INSERT INTO api_keys (key_hash, key_prefix, name, key_fast) VALUES (?,?,?,?)",
+                     ("x" * 64, "sk-db…", "db", config.fast_key_digest("sk-db-key")))
+        conn.commit()
+        with patch.object(config, "ENABLE_STATS", True), patch.object(config, "_db_keys_ok", None), \
+                patch.dict(os.environ, {"API_KEYS": ""}, clear=False), \
+                patch("config._load_config_file", return_value={}):
+            with patch.object(config, "_db", conn):
+                assert config.validate_api_key("sk-db-key")
+            broken = MagicMock()
+            broken.execute.side_effect = sqlite3.OperationalError("locked")
+            with patch.object(config, "_db", broken):
+                config.reset_api_keys_cache()
+                assert config.auth_enabled()
+                assert config.validate_api_key("sk-db-key")
+
+    def test_require_auth_without_keys(self):
+        with patch.object(config, "REQUIRE_AUTH", True), \
+                patch.dict(os.environ, {"API_KEYS": ""}, clear=False), \
+                patch("config._load_config_file", return_value={}):
+            assert config.auth_enabled()
+
+
+class TestHardenedEndpoints:
+    @pytest.fixture
+    def client(self):
+        app_module.app.config["TESTING"] = True
+        with app_module.app.test_client() as c:
+            yield c
+
+    def setup_method(self):
+        _reset_key_state()
+        with proxy._deployment_lock:
+            for d in proxy._deployment_active:
+                proxy._deployment_active[d] = 0
+
+    def teardown_method(self):
+        _reset_key_state()
+
+    @patch("app.auth_enabled", return_value=True)
+    @patch("app.authenticate_api_key", return_value=None)
+    def test_health_public_view_is_minimal(self, mock_authn, mock_auth, client):
+        data = client.get("/health?verbose=1").get_json()
+        assert set(data) == {"status", "has_token"}
+
+    @patch("app.auth_enabled", return_value=True)
+    @patch("app.authenticate_api_key", return_value=_TEST_IDENT)
+    def test_health_full_view_with_key(self, mock_authn, mock_auth, client):
+        data = client.get("/health?verbose=1", headers={"x-api-key": "k"}).get_json()
+        assert "deployments_active" in data and "token_error" in data
+
+    @patch("app.auth_enabled", return_value=True)
+    @patch("app.authenticate_api_key", return_value=None)
+    def test_stats_requires_auth(self, mock_authn, mock_auth, client):
+        assert client.get("/stats").status_code == 401
+
+    @patch("app.auth_enabled", return_value=True)
+    @patch("app.authenticate_api_key", return_value=None)
+    def test_bruteforce_is_rate_limited(self, mock_authn, mock_auth, client):
+        codes = [client.post("/v1/messages", json={}, headers={"x-api-key": f"bad{i}"}).status_code
+                 for i in range(config.AUTH_FAIL_LIMIT + 3)]
+        assert codes[0] == 401
+        assert codes[-1] == 429
+        # Once blocked, verification runs without the slow path.
+        assert mock_authn.call_args.kwargs.get("allow_slow") is False
+
+    @patch("app.auth_enabled", return_value=True)
+    def test_blocked_ip_still_accepts_valid_key(self, mock_auth, client):
+        ip = "127.0.0.1"
+        for _ in range(config.AUTH_FAIL_LIMIT):
+            app_module._record_auth_failure(ip)
+        with patch("app.authenticate_api_key", return_value=_TEST_IDENT), \
+                patch("app.get_token", return_value=None):
+            r = client.post("/v1/messages", json={"messages": []}, headers={"x-api-key": "good"})
+        assert r.status_code == 503  # got past auth
+
+    def test_admin_bucket_separate_from_client(self, client):
+        for _ in range(config.AUTH_FAIL_LIMIT):
+            app_module._record_auth_failure("127.0.0.1")
+        assert not app_module._auth_blocked("127.0.0.1", "admin")
+
+    def test_forwarded_ip_trusted_only_from_private_peer(self, client):
+        with app_module.app.test_request_context(
+                "/", headers={"CF-Connecting-IP": "203.0.113.9"},
+                environ_base={"REMOTE_ADDR": "127.0.0.1"}):
+            assert app_module._client_ip() == "203.0.113.9"
+        with app_module.app.test_request_context(
+                "/", headers={"CF-Connecting-IP": "203.0.113.9"},
+                environ_base={"REMOTE_ADDR": "8.8.8.8"}):
+            assert app_module._client_ip() == "8.8.8.8"
+
+    @patch("app.auth_enabled", return_value=False)
+    def test_oversized_body_returns_413(self, mock_auth, client):
+        big = b'{"messages":"' + b"x" * (app_module.app.config["MAX_CONTENT_LENGTH"] + 10) + b'"}'
+        resp = client.post("/v1/messages", data=big, content_type="application/json")
+        assert resp.status_code == 413
+        assert resp.get_json()["error"]["type"] == "request_too_large"
+
+    @patch("app.auth_enabled", return_value=False)
+    @patch("app.get_token", return_value="t")
+    def test_deeply_nested_body_is_400_not_500(self, mock_tok, mock_auth, client):
+        deep = "[" * 100000 + "]" * 100000
+        resp = client.post("/v1/messages", data='{"messages": ' + deep + "}",
+                           content_type="application/json")
+        assert resp.status_code in (400, 413)
+
+    def test_adapt_body_tolerates_malformed_tools(self):
+        body, _, model = proxy.adapt_body({"model": 123, "tools": ["x", None, {"name": "ok"}],
+                                           "messages": []})
+        assert body["tools"] == [{"name": "ok"}]
+        assert model == "123"
+
+    def test_adapt_body_stream_must_be_true(self):
+        _, is_stream, _ = proxy.adapt_body({"stream": "false"})
+        assert is_stream is False
+
+    @patch("app.auth_enabled", return_value=False)
+    @patch("app.get_token", return_value="fake-token")
+    @patch("proxy._api_session")
+    def test_upstream_401_retry_closes_first_response(self, mock_session, mock_tok, mock_auth, client):
+        first = MagicMock(status_code=401)
+        second = MagicMock(status_code=200, content=b'{"usage":{}}', headers={"Content-Type": "application/json"})
+        mock_session.post.side_effect = [first, second]
+        with patch("proxy._fetch_token", return_value="new"):
+            assert client.post("/v1/messages", json={"messages": []}).status_code == 200
+        first.close.assert_called_once()
+
+    def test_admin_custom_key_must_be_long(self, client, tmp_path):
+        conn = config.init_db(str(tmp_path / "a.db"))
+        with patch.object(app_module, "_db", conn), patch.object(config, "_db", conn), \
+                patch.object(app_module, "ENABLE_STATS", True), \
+                patch("app.admin_token_configured", return_value=True), \
+                patch("app.validate_admin_token", return_value=True):
+            r = client.post("/admin/keys", json={"name": "x", "key": "short"})
+            assert r.status_code == 400
+            r = client.post("/admin/keys", json={"name": "x"})
+            assert r.status_code == 201
+            key = r.get_json()["key"]
+            row = conn.execute("SELECT key_fast FROM api_keys").fetchone()
+            assert row[0] == config.fast_key_digest(key)
+
+
+# ---------------------------------------------------------------------------
+# Logging / statistics
+# ---------------------------------------------------------------------------
+
+class TestStreamOutcomeAccounting:
+    def _resp(self, events):
+        r = MagicMock()
+        r.iter_content.return_value = [(e + "\n\n").encode() for e in events]
+        return r
+
+    def _run(self, resp, consume=None):
+        with patch("proxy.log_usage") as mock_log:
+            gen = proxy.inject_sse_events(resp, "dep-a", _TEST_IDENT, time.time(),
+                                          usage_ctx={"model": "claude-x", "endpoint": "messages"})
+            out = []
+            if consume is None:
+                out = list(gen)
+            else:
+                for _ in range(consume):
+                    out.append(next(gen))
+                gen.close()
+            assert mock_log.call_count == 1
+            return mock_log.call_args, b"".join(out).decode()
+
+    def test_completed_stream_is_200_with_stop_reason(self):
+        args, out = self._run(self._resp([
+            'data: {"type":"message_start","message":{"usage":{"input_tokens":10,"output_tokens":1}}}',
+            'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":7}}',
+            'data: {"type":"message_stop"}',
+        ]))
+        pos, kw = args
+        assert pos[2] == 10 and pos[3] == 7 and pos[4] == 200
+        assert kw["stop_reason"] == "end_turn" and kw["model"] == "claude-x"
+        assert "event: ping" in out  # ping after message_start
+
+    def test_stream_without_message_stop_is_502(self):
+        (pos, kw), _ = self._run(self._resp([
+            'data: {"type":"message_start","message":{"usage":{"input_tokens":10}}}',
+        ]))
+        assert pos[4] == 502 and kw["error_type"] == "incomplete_stream"
+
+    def test_upstream_error_event_status(self):
+        (pos, kw), _ = self._run(self._resp([
+            'data: {"type":"error","error":{"type":"overloaded_error","message":"busy"}}',
+        ]))
+        assert pos[4] == 529 and kw["error_type"] == "overloaded_error"
+
+    def test_client_disconnect_is_499(self):
+        (pos, kw), _ = self._run(self._resp([
+            'data: {"type":"message_start","message":{"usage":{"input_tokens":10}}}',
+            'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"hi"}}',
+            'data: {"type":"message_stop"}',
+        ]), consume=1)
+        assert pos[4] == 499 and kw["error_type"] == "client_closed"
+
+    def test_keepalive_emitted_while_upstream_silent(self):
+        class SlowResp:
+            def iter_content(self, chunk_size=None):
+                yield b'data: {"type":"message_start","message":{}}\n\n'
+                time.sleep(0.35)
+                yield b'data: {"type":"message_stop"}\n\n'
+
+            def close(self):
+                pass
+        with patch.object(proxy, "SSE_PING_INTERVAL", 0.1), patch("proxy.log_usage"):
+            out = b"".join(proxy.inject_sse_events(SlowResp(), "dep-a")).decode()
+        assert out.count("event: ping") >= 3  # 1 after message_start + >=2 idle pings
+        assert out.index("event: message_stop") > out.rindex("event: ping")
+
+    def test_initial_padding(self):
+        with patch.object(proxy, "SSE_INITIAL_PADDING", 100), patch("proxy.log_usage"):
+            out = list(proxy.inject_sse_events(self._resp(['data: {"type":"message_stop"}']), "dep-a"))
+        assert out[0].startswith(b":") and len(out[0]) >= 100
+
+
+class TestUsageLogSchema:
+    def test_v2_db_gets_v3_columns(self, tmp_path):
+        path = str(tmp_path / "v2.db")
+        c = sqlite3.connect(path)
+        c.execute("CREATE TABLE api_keys (key_hash TEXT PRIMARY KEY, key_prefix TEXT, name TEXT NOT NULL, "
+                  "created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, enabled BOOLEAN DEFAULT 1)")
+        c.execute("CREATE TABLE usage_log (id INTEGER PRIMARY KEY AUTOINCREMENT, key_hash TEXT NOT NULL, "
+                  "key_prefix TEXT, timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP, deployment_id TEXT, "
+                  "input_tokens INTEGER DEFAULT 0, output_tokens INTEGER DEFAULT 0, status_code INTEGER, "
+                  "stream BOOLEAN, duration_ms INTEGER)")
+        c.execute("INSERT INTO usage_log (key_hash, status_code) VALUES ('h', 200)")
+        c.commit()
+        c.close()
+        conn = config.init_db(path)
+        cols = set(config._column_names(conn, "usage_log"))
+        assert {"model", "endpoint", "error_type", "client_ip", "request_id"} <= cols
+        assert "key_fast" in config._column_names(conn, "api_keys")
+        assert conn.execute("SELECT COUNT(*) FROM usage_log").fetchone()[0] == 1
+
+    def test_log_usage_writes_extra_fields(self, tmp_path):
+        conn = config.init_db(str(tmp_path / "u.db"))
+        with patch.object(config, "_db", conn), patch.object(config, "ENABLE_STATS", True):
+            config.log_usage(_TEST_IDENT, "dep-a", 5, 6, 200, True, 12, model="claude-x",
+                             endpoint="messages", client_ip="1.2.3.4", request_id="req_1",
+                             user_agent="u" * 500)
+        row = conn.execute("SELECT key_prefix, model, endpoint, client_ip, request_id, "
+                           "length(user_agent) FROM usage_log").fetchone()
+        assert row == ("sk-test", "claude-x", "messages", "1.2.3.4", "req_1", 200)
+
+    def test_admin_usage_group_by_model(self, tmp_path):
+        conn = config.init_db(str(tmp_path / "g.db"))
+        with patch.object(config, "_db", conn), patch.object(config, "ENABLE_STATS", True):
+            for m, st in (("opus", 200), ("opus", 502), ("haiku", 200)):
+                config.log_usage(_TEST_IDENT, "d", 1, 1, st, False, 1, model=m)
+        app_module.app.config["TESTING"] = True
+        with app_module.app.test_client() as client, patch.object(app_module, "_db", conn), \
+                patch.object(config, "_db", conn), patch.object(app_module, "ENABLE_STATS", True), \
+                patch("app.admin_token_configured", return_value=True), \
+                patch("app.validate_admin_token", return_value=True):
+            data = client.get("/admin/usage?group_by=day,model").get_json()
+            by_model = {d["model"]: d for d in data}
+            assert by_model["opus"]["requests"] == 2 and by_model["opus"]["errors"] == 1
+            assert "date" in by_model["haiku"]
+            assert client.get("/admin/usage?group_by=evil").status_code == 400
+            assert client.get("/admin/usage?days=-5").status_code == 400

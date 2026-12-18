@@ -22,5 +22,11 @@
   "api_keys": ["sk-your-key-1", "sk-your-key-2"],
   "enable_stats": false,
   "//admin_token": "Required to hit /admin/* endpoints. If unset, the admin API returns 403.",
-  "admin_token": ""
+  "admin_token": "",
+  "//require_auth": "true = reject all requests when no api_keys are configured (fail closed).",
+  "require_auth": false,
+  "stats_retention_days": 0,
+  "sse_ping_interval": 10,
+  "sse_initial_padding": 0,
+  "max_request_body_mb": 32
 }
