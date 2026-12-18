@@ -8,6 +8,7 @@ Manages API key validation and SQLite usage logging.
 import os
 import sys
 import json
+import hmac
 import time
 import hashlib
 import logging
@@ -245,21 +246,13 @@ def run_blocking(fn, *args):
 #   key_hash — PBKDF2-HMAC-SHA256 (600k iters). Stable row identifier used by
 #              the admin API and usage_log; computed rarely (key creation,
 #              admin lookups, one-time legacy backfill).
-#   key_fast — PBKDF2-HMAC-SHA512, 1024 iters (~0.7 ms). Lookup digest for
-#              keys the process hasn't seen yet. Server-generated keys carry
-#              256 bits of entropy and admin-supplied keys must be >= 32 chars,
-#              so a 600k-iteration KDF adds no meaningful protection for them
-#              while turning every unauthenticated request into a
-#              CPU-exhaustion vector (~90 ms each on the single gevent worker).
-#
-# Per request, in order:
-#   1. in-memory cache of keys already verified by this process (dict lookup,
-#      invalidated whenever the key set is rebuilt) — the normal path;
-#   2. key_fast digest, computed on a native thread (off the event loop);
-#   3. legacy rows without key_fast: 600k PBKDF2, max 2 concurrent, then
-#      key_fast is back-filled.
-# Client IPs over the failed-auth limit only get step 1, so a flood of bogus
-# keys costs no hashing at all once it is throttled.
+#   key_fast — HMAC-SHA512 with a fixed domain-separation key (256-bit
+#              preimage margin even against Grover-style quantum search). Used for the
+#              per-request lookup so authentication costs microseconds instead
+#              of ~90 ms of CPU. Server-generated keys carry 256 bits of
+#              entropy and admin-supplied keys must be >= 32 chars, so a slow
+#              KDF adds no meaningful protection for them, while it turned
+#              every unauthenticated request into a CPU-exhaustion vector.
 #
 # DB rows created before key_fast existed are "legacy": a request whose fast
 # digest misses is checked against them with PBKDF2 (offloaded to a native
@@ -272,8 +265,7 @@ def run_blocking(fn, *args):
 # If the DB source can't be read, the previous key set is kept; if it has
 # never been read successfully, auth fails CLOSED (all requests rejected).
 # ---------------------------------------------------------------------------
-_FAST_KEY = b"aicore-proxy/api-key/lookup-v3"
-_FAST_ITERS = 1024
+_FAST_KEY = b"aicore-proxy/api-key/lookup-v2"
 _PBKDF2_SALT = b"aicore-proxy/api-key"
 _PBKDF2_ITERS = 600_000
 
@@ -284,10 +276,8 @@ _legacy_index = {}          # key_hash -> identity dict (DB rows without key_fas
 _db_keys_ok = None          # None = never loaded, True = last load OK, False = last load failed
 _db_index_cache = ({}, {})  # last good (fast, legacy) from DB
 _api_key_hashes = set()     # all active key_hash values (introspection/tests)
-_pbkdf2_memo = OrderedDict()  # raw key -> key_hash, bounded LRU
+_pbkdf2_memo = OrderedDict()  # key_fast -> key_hash, bounded LRU
 _PBKDF2_MEMO_MAX = 512
-_verified = OrderedDict()     # raw key -> identity, keys verified by this process (LRU)
-_VERIFIED_MAX = 1024
 _slow_verify_sem = threading.BoundedSemaphore(2)
 # Short (possibly human-chosen) legacy DB keys are never given a persisted
 # fast digest — they stay on the PBKDF2 path so a DB leak can't be
@@ -296,22 +286,15 @@ MIN_FAST_KEY_LEN = 32
 
 
 def fast_key_digest(key):
-    """Lookup digest (PBKDF2-HMAC-SHA512, 1024 iterations) for high-entropy API keys.
+    """Keyed digest used for per-request lookup of high-entropy API keys.
 
-    Deliberately light: see the section comment above. Short keys never get
-    this digest persisted. '' for empty input.
-    """
+    Not a password hash by design: keys are server-generated with 256 bits of
+    entropy (or required to be >= 32 chars), so a slow KDF adds nothing but a
+    CPU-exhaustion vector. Short keys never get this digest persisted.
+    '' for empty input."""
     if not key:
         return ""
-    return hashlib.pbkdf2_hmac("sha512", key.encode("utf-8"), _FAST_KEY,
-                               _FAST_ITERS, dklen=64).hex()
-
-
-def _remember(cache, key, value, limit):
-    cache[key] = value
-    cache.move_to_end(key)
-    while len(cache) > limit:
-        cache.popitem(last=False)
+    return hmac.new(_FAST_KEY, key.encode("utf-8"), hashlib.sha512).hexdigest()
 
 
 def _pbkdf2(key):
@@ -323,19 +306,22 @@ def hash_key(key):
     """Return the deterministic PBKDF2-HMAC-SHA256 hex digest of an API key.
 
     This is the stable identifier stored in api_keys.key_hash / usage_log.
-    Memoized per key (bounded LRU) and offloaded off the event loop.
+    Memoized per key (by fast digest) and offloaded off the event loop.
     Empty/None → ''.
     """
     if not key:
         return ""
+    fd = fast_key_digest(key)
     with _api_keys_lock:
-        kh = _pbkdf2_memo.get(key)
+        kh = _pbkdf2_memo.get(fd)
         if kh:
-            _pbkdf2_memo.move_to_end(key)
+            _pbkdf2_memo.move_to_end(fd)
             return kh
     kh = run_blocking(_pbkdf2, key)
     with _api_keys_lock:
-        _remember(_pbkdf2_memo, key, kh, _PBKDF2_MEMO_MAX)
+        _pbkdf2_memo[fd] = kh
+        while len(_pbkdf2_memo) > _PBKDF2_MEMO_MAX:
+            _pbkdf2_memo.popitem(last=False)
     return kh
 
 
@@ -396,7 +382,7 @@ def _refresh_api_keys(force=False):
             if isinstance(k, str) and k.strip():
                 plain.append((k.strip(), "config"))
     for k, src in plain:
-        fast[run_blocking(fast_key_digest, k)] = _identity(hash_key(k), key_prefix(k), src, src)
+        fast[fast_key_digest(k)] = _identity(hash_key(k), key_prefix(k), src, src)
 
     # Source 3: SQLite DB
     if ENABLE_STATS and _db:
@@ -426,16 +412,6 @@ def _refresh_api_keys(force=False):
         _fast_index = fast
         _legacy_index = legacy
         _api_key_hashes = {i["key_hash"] for i in fast.values()} | set(legacy)
-        # Drop cached verifications for keys that were deleted/disabled, and
-        # refresh the identity (name may have changed) for the rest.
-        by_hash = {i["key_hash"]: i for i in fast.values()}
-        by_hash.update(legacy)
-        for k in list(_verified):
-            ident = by_hash.get(_verified[k]["key_hash"])
-            if ident is None:
-                del _verified[k]
-            else:
-                _verified[k] = ident
 
 
 def _db_failed_closed():
@@ -463,40 +439,25 @@ def _backfill_key_fast(key_hash, fd):
         logger.warning("key_fast back-fill failed: %s", e)
 
 
-def authenticate_api_key(key, allow_hashing=True):
+def authenticate_api_key(key, allow_slow=True):
     """Return the identity dict for a valid key, else None.
 
-    allow_hashing=False only consults keys this process has already verified
-    (no KDF work at all) — used for callers that are already rate-limited.
+    allow_slow=False skips the PBKDF2 fallback for legacy DB rows (used for
+    callers that are already rate-limited).
     """
-    if not key or not isinstance(key, str) or len(key) > 512:
+    if not key or not isinstance(key, str):
         return None
     _refresh_api_keys()
-    with _api_keys_lock:
-        ident = _verified.get(key)
-        if ident:
-            _verified.move_to_end(key)
-            return ident
-        if not (_fast_index or _legacy_index):
-            return None
-    if not allow_hashing:
-        return None
-    fd = run_blocking(fast_key_digest, key)
+    fd = fast_key_digest(key)
     with _api_keys_lock:
         ident = _fast_index.get(fd)
         has_legacy = bool(_legacy_index)
-    if ident is None and has_legacy:
-        ident = _verify_legacy(key, fd)
     if ident:
-        with _api_keys_lock:
-            _remember(_verified, key, ident, _VERIFIED_MAX)
-    return ident
-
-
-def _verify_legacy(key, fd):
-    """Slow path: DB rows without key_fast (created before v3)."""
-    # Bounded concurrency so a flood of bogus keys can only ever occupy two
-    # native threads.
+        return ident
+    if not has_legacy or not allow_slow:
+        return None
+    # Slow path: legacy DB rows without key_fast. Bounded concurrency so a
+    # flood of bogus keys can only ever occupy two native threads.
     if not _slow_verify_sem.acquire(timeout=0.5):
         logger.warning("Legacy key verification busy; rejecting request")
         return None
@@ -508,12 +469,12 @@ def _verify_legacy(key, fd):
     with _api_keys_lock:
         ident = _legacy_index.get(kh)
         if ident:
-            _remember(_pbkdf2_memo, key, kh, _PBKDF2_MEMO_MAX)
+            # Cache in memory either way (until the next 60s rebuild); only
+            # long keys get the fast digest written to the DB.
+            _fast_index[fd] = ident
+            _pbkdf2_memo[fd] = kh
             if persist:
                 _legacy_index.pop(kh, None)
-                _fast_index[fd] = ident
-    # Short keys are only cached in memory (_verified); they never get a
-    # stored fast digest, so a DB leak can't be brute-forced cheaply.
     if ident and persist:
         _backfill_key_fast(kh, fd)
     return ident

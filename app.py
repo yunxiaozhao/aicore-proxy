@@ -34,7 +34,7 @@ from config import (
     MAX_REQUEST_BODY_MB, AUTH_FAIL_LIMIT, AUTH_FAIL_WINDOW,
     auth_enabled, authenticate_api_key, validate_api_key, reset_api_keys_cache,
     admin_token_configured, validate_admin_token,
-    hash_key, key_prefix, fast_key_digest, run_blocking,
+    hash_key, key_prefix, fast_key_digest,
     log_usage, db_execute, db_execute_write, logger,
     _db,
 )
@@ -222,7 +222,7 @@ def _require_client_auth(endpoint=None):
         return raw, None
     ip = getattr(g, "client_ip", "")
     blocked = _auth_blocked(ip)
-    ident = authenticate_api_key(raw, allow_hashing=not blocked)
+    ident = authenticate_api_key(raw, allow_slow=not blocked)
     if ident is None and blocked:
         return None, _rate_limited_response()
     if ident is None:
@@ -247,23 +247,14 @@ def _extract_admin_token():
 
 
 def _caller_is_privileged():
-    """True if the request carries a valid admin token or client key.
-
-    Used by /health, which never returns 401: a wrong key just yields the
-    public view, but still counts toward the per-IP failed-auth limit.
-    """
+    """True if the request carries a valid client key or admin token (no rate-limit side effects)."""
     if validate_admin_token(_extract_admin_token()):
         return True
     if not auth_enabled():
         return True
     key = _extract_client_key()
-    if not key:
-        return False
-    ip = getattr(g, "client_ip", "")
-    ident = authenticate_api_key(key, allow_hashing=not _auth_blocked(ip))
-    if ident is None:
-        _record_auth_failure(ip)
-    return ident is not None
+    # No slow (legacy PBKDF2) verification on this unauthenticated, unthrottled path.
+    return bool(key) and authenticate_api_key(key, allow_slow=False) is not None
 
 
 # ---------------------------------------------------------------------------
@@ -707,7 +698,7 @@ def admin_create_key():
     try:
         db_execute_write(
             "INSERT INTO api_keys (key_hash, key_prefix, name, key_fast) VALUES (?, ?, ?, ?)",
-            (kh, kp, name.strip(), run_blocking(fast_key_digest, key)),
+            (kh, kp, name.strip(), fast_key_digest(key)),
         )
     except sqlite3.IntegrityError:
         return jsonify({"error": "Key already exists"}), 409
@@ -732,7 +723,7 @@ def admin_delete_key(identifier):
     candidates = []
     if len(identifier) == 64 and all(c in "0123456789abcdef" for c in identifier.lower()):
         candidates.append(("key_hash", identifier.lower()))
-    candidates.append(("key_fast", run_blocking(fast_key_digest, identifier)))
+    candidates.append(("key_fast", fast_key_digest(identifier)))
     candidates.append(("key_hash", None))  # lazily computed PBKDF2 (legacy rows)
     for col, val in candidates:
         if val is None:
