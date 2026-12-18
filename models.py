@@ -300,7 +300,8 @@ def _refresh_cache(force=False):
         # Do not evict cached data on failure — one bad refresh shouldn't
         # break /v1/models. On the very first attempt, fall through to the
         # static fallback so the endpoint still returns something useful.
-        print(f"[proxy] models: SAP deployment fetch failed: {e}", flush=True)
+        from config import logger
+        logger.warning("models: SAP deployment fetch failed: %s", e)
         with _cache_lock:
             _cache["last_error"] = str(e)
             _cache["fetched_at"] = now  # rate-limit failing calls to once per TTL

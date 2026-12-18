@@ -3,12 +3,25 @@ name: Build and Push Docker Image
 on:
   push:
     branches: [master]
+  pull_request:
 
 permissions:
   contents: read
 
 jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt pytest
+      - run: python -m pytest -q
+
   build-and-push:
+    needs: test
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -29,4 +42,6 @@ jobs:
           context: .
           platforms: linux/amd64,linux/arm64
           push: true
-          tags: yunxiaozhao/aicore-proxy:latest
+          tags: |
+            yunxiaozhao/aicore-proxy:latest
+            yunxiaozhao/aicore-proxy:sha-${{ github.sha }}
