@@ -278,10 +278,19 @@ _api_key_hashes = set()     # all active key_hash values (introspection/tests)
 _pbkdf2_memo = OrderedDict()  # key_fast -> key_hash, bounded LRU
 _PBKDF2_MEMO_MAX = 512
 _slow_verify_sem = threading.BoundedSemaphore(2)
+# Short (possibly human-chosen) legacy DB keys are never given a persisted
+# fast digest — they stay on the PBKDF2 path so a DB leak can't be
+# brute-forced cheaply. Server-generated keys are ~46 chars.
+MIN_FAST_KEY_LEN = 32
 
 
 def fast_key_digest(key):
-    """Cheap keyed digest used for per-request key lookup. '' for empty input."""
+    """Keyed digest used for per-request lookup of high-entropy API keys.
+
+    Not a password hash by design: keys are server-generated with 256 bits of
+    entropy (or required to be >= 32 chars), so a slow KDF adds nothing but a
+    CPU-exhaustion vector. Short keys never get this digest persisted.
+    '' for empty input."""
     if not key:
         return ""
     return hmac.new(_FAST_KEY, key.encode("utf-8"), hashlib.sha256).hexdigest()
@@ -316,10 +325,15 @@ def hash_key(key):
 
 
 def key_prefix(key):
-    """Return a masked prefix suitable for display: first 12 chars + '…'."""
+    """Return a masked prefix suitable for display: first 12 chars + '…'.
+
+    Never reveals more than a third of the key, so short keys aren't shown
+    (or logged) in full.
+    """
     if not key:
         return ""
-    return (key[:12] + "…") if len(key) > 12 else key
+    n = min(12, len(key) // 3)
+    return key[:n] + "…"
 
 
 def _identity(key_hash, prefix, name, source):
@@ -450,12 +464,17 @@ def authenticate_api_key(key, allow_slow=True):
         kh = run_blocking(_pbkdf2, key)
     finally:
         _slow_verify_sem.release()
+    persist = len(key) >= MIN_FAST_KEY_LEN
     with _api_keys_lock:
-        ident = _legacy_index.pop(kh, None)
+        ident = _legacy_index.get(kh)
         if ident:
+            # Cache in memory either way (until the next 60s rebuild); only
+            # long keys get the fast digest written to the DB.
             _fast_index[fd] = ident
             _pbkdf2_memo[fd] = kh
-    if ident:
+            if persist:
+                _legacy_index.pop(kh, None)
+    if ident and persist:
         _backfill_key_fast(kh, fd)
     return ident
 
@@ -717,6 +736,15 @@ def _maybe_prune():
         logger.warning("usage_log prune failed: %s", e)
 
 
+def _log_key_label(ident):
+    """Key label for the access log: name and a short hash id, never key characters."""
+    kh = ident.get("key_hash") or ""
+    name = ident.get("name") or ""
+    if not kh:
+        return ident.get("source") or "-"
+    return f"{name}#{kh[:8]}" if name else f"#{kh[:8]}"
+
+
 def log_usage(api_key, deployment_id, input_tokens, output_tokens, status_code, stream, duration_ms,
               **extra):
     """Record one finished request: an access-log line always, a usage_log row if stats are on.
@@ -737,7 +765,7 @@ def log_usage(api_key, deployment_id, input_tokens, output_tokens, status_code, 
         bool(stream), status_code,
         f" error={fields['error_type']}" if fields["error_type"] else "",
         deployment_id or "-", input_tokens, output_tokens, duration_ms,
-        ident.get("key_prefix") or "-", fields["client_ip"] or "-",
+        _log_key_label(ident), fields["client_ip"] or "-",
         f" stop={fields['stop_reason']}" if fields["stop_reason"] else "",
     )
     if not ENABLE_STATS or not _db:

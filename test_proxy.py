@@ -1092,24 +1092,42 @@ class TestFastKeyAuth:
                         assert config.validate_api_key("sk-good-key")
                     assert time.time() - t < 0.5
 
-    def test_legacy_db_key_verified_and_backfilled(self, tmp_path):
-        """DB rows without key_fast (created before v3) still authenticate once
-        via PBKDF2, then get key_fast back-filled."""
-        conn = config.init_db(str(tmp_path / "t.db"))
+    LEGACY = "sk-legacy-key-0123456789abcdefghijklmnop"
+
+    def test_short_legacy_key_not_persisted(self, tmp_path):
+        conn = config.init_db(str(tmp_path / "s.db"))
         conn.execute("INSERT INTO api_keys (key_hash, key_prefix, name) VALUES (?, ?, ?)",
-                     (config._pbkdf2("sk-legacy-key"), "sk-legacy-ke…", "legacy"))
+                     (config._pbkdf2("sk-short"), "sk…", "short"))
         conn.commit()
         with patch.object(config, "_db", conn), patch.object(config, "ENABLE_STATS", True), \
                 patch.object(config, "_db_keys_ok", None), \
                 patch.dict(os.environ, {"API_KEYS": ""}, clear=False), \
                 patch("config._load_config_file", return_value={}):
-            ident = config.authenticate_api_key("sk-legacy-key")
+            assert config.authenticate_api_key("sk-short")
+            assert conn.execute("SELECT key_fast FROM api_keys").fetchone()[0] is None
+
+    def test_key_prefix_never_reveals_short_key(self):
+        assert config.key_prefix("sk-key1") == "sk…"
+        assert config.key_prefix("sk-" + "a" * 43) == "sk-aaaaaaaaa…"
+
+    def test_legacy_db_key_verified_and_backfilled(self, tmp_path):
+        """DB rows without key_fast (created before v3) still authenticate once
+        via PBKDF2, then get key_fast back-filled."""
+        conn = config.init_db(str(tmp_path / "t.db"))
+        conn.execute("INSERT INTO api_keys (key_hash, key_prefix, name) VALUES (?, ?, ?)",
+                     (config._pbkdf2(self.LEGACY), "sk-legacy-ke…", "legacy"))
+        conn.commit()
+        with patch.object(config, "_db", conn), patch.object(config, "ENABLE_STATS", True), \
+                patch.object(config, "_db_keys_ok", None), \
+                patch.dict(os.environ, {"API_KEYS": ""}, clear=False), \
+                patch("config._load_config_file", return_value={}):
+            ident = config.authenticate_api_key(self.LEGACY)
             assert ident and ident["name"] == "legacy"
             row = conn.execute("SELECT key_fast FROM api_keys").fetchone()
-            assert row[0] == config.fast_key_digest("sk-legacy-key")
+            assert row[0] == config.fast_key_digest(self.LEGACY)
             # Next lookup must not need PBKDF2.
             with patch("config._pbkdf2", side_effect=AssertionError("slow path used")):
-                assert config.authenticate_api_key("sk-legacy-key")
+                assert config.authenticate_api_key(self.LEGACY)
             assert config.authenticate_api_key("sk-wrong") is None
 
 
