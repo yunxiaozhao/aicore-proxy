@@ -4,8 +4,8 @@ Flask application — all HTTP route handlers for aicore-proxy.
 Routes:
   POST /v1/messages              — main proxy endpoint (Anthropic Messages API)
   POST /v1/messages/count_tokens — pre-flight token count (Anthropic Token Count API)
-  GET  /v1/models                — list advertised models (Anthropic-format catalog)
-  GET  /v1/models/<id>           — fetch one model entry
+  GET  /v1/models  (/models)     — list models (Anthropic + OpenAI compatible shape)
+  GET  /v1/models/<id> (/models/<id>) — fetch one model entry
   GET  /health                   — health check (public: status only; details need a key)
   GET  /stats                    — deployment active connections + global counters (needs a key)
   GET  /admin/keys               — list API keys
@@ -456,19 +456,28 @@ def messages():
 # (see https://platform.claude.com/docs/en/api/models/list).
 # ---------------------------------------------------------------------------
 
-@app.route("/v1/models", methods=["GET"])
+@app.route("/v1/models", methods=["GET"], strict_slashes=False)
+@app.route("/models", methods=["GET"], strict_slashes=False)
 def list_models():
-    """List available models. Supports ?after_id, ?before_id, ?limit like Anthropic."""
+    """List available models.
+
+    Anthropic-style cursor paging (?after_id, ?before_id, ?limit) is honoured;
+    the response also carries OpenAI's `"object": "list"` so OpenAI-style
+    clients (which configure a base URL with or without /v1 and call
+    `<base>/models`) recognise it. Without an explicit ?limit, all models are
+    returned in one page: OpenAI clients never paginate.
+    """
     _ident, auth_err = _require_client_auth()
     if auth_err:
         return auth_err
     after_id = request.args.get("after_id")
     before_id = request.args.get("before_id")
-    limit = request.args.get("limit", 20, type=int)
+    limit = request.args.get("limit", 1000, type=int)
     page, has_more, first_id, last_id = paginate(
         get_models(), after_id=after_id, before_id=before_id, limit=limit
     )
     return jsonify({
+        "object": "list",
         "data": page,
         "has_more": has_more,
         "first_id": first_id,
@@ -476,12 +485,14 @@ def list_models():
     })
 
 
-@app.route("/v1/models/<model_id>", methods=["GET"])
+@app.route("/v1/models/<path:model_id>", methods=["GET"])
+@app.route("/models/<path:model_id>", methods=["GET"])
 def get_model_route(model_id):
     """Fetch one model entry by id. 404 if not in the catalog."""
     _ident, auth_err = _require_client_auth()
     if auth_err:
         return auth_err
+    model_id = model_id.rstrip("/")
     m = get_model(model_id)
     if m is None:
         return _anthropic_error(404, "not_found_error", f"model '{model_id[:200]}' not found")

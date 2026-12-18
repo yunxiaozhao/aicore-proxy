@@ -19,7 +19,9 @@ MODELS_STATIC_FALLBACK=false to make failures visible.
 """
 
 import os
+import re
 import time
+import calendar
 import threading
 import requests as req_lib
 
@@ -120,6 +122,11 @@ _STATIC_FALLBACK_IDS = [
 # ---------------------------------------------------------------------------
 _TTL = int(os.environ.get("MODELS_CACHE_TTL", "60"))  # seconds
 _STATIC_FALLBACK = os.environ.get("MODELS_STATIC_FALLBACK", "true").lower() in ("1", "true", "yes")
+# Only advertise models served by deployments this proxy actually routes to
+# (SAP_DEPLOYMENT_ID*). Other deployments in the same resource group (GPT,
+# Gemini, embeddings, …) can't be reached through /v1/messages. Set
+# MODELS_ALL_DEPLOYMENTS=true to list every RUNNING deployment instead.
+_ONLY_CONFIGURED = os.environ.get("MODELS_ALL_DEPLOYMENTS", "false").lower() not in ("1", "true", "yes")
 
 
 # ---------------------------------------------------------------------------
@@ -139,15 +146,19 @@ _cache = {
 # Model-name normalization + enrichment
 # ---------------------------------------------------------------------------
 
-def _normalize_id(raw_name):
-    """Strip Bedrock-style prefixes so IDs match Anthropic's public model IDs.
+_SAP_CLAUDE_RE = re.compile(r"^claude-(\d+(?:[.-]\d+)?)-(opus|sonnet|haiku|fable)(-.*)?$")
 
-    SAP AI Core Claude deployments typically expose model names like
-    "anthropic--claude-4.6-opus" or "anthropic.claude-3-5-sonnet-20240620";
-    Anthropic's own API uses "claude-opus-4-6" / "claude-3-5-sonnet-20240620".
-    We lowercase, strip a leading "anthropic--" or "anthropic." prefix, and
-    leave the rest untouched — good enough to match the metadata table and
-    close enough to what clients expect to see back.
+
+def _normalize_id(raw_name):
+    """Map SAP / Bedrock model names onto Anthropic's public model IDs.
+
+    SAP AI Core exposes e.g. "anthropic--claude-5.5-opus" (version first,
+    dotted); Bedrock uses "anthropic.claude-3-5-sonnet-20240620". Anthropic's
+    own IDs are family-first and dash-separated: "claude-opus-5-5". We
+    lowercase, strip the vendor prefix, and reorder "claude-<ver>-<family>"
+    into "claude-<family>-<ver>" with dots turned into dashes. Legacy
+    Claude 3.x ids ("claude-3-5-sonnet-…") are already Anthropic's format
+    and are left as they are.
     """
     if not raw_name:
         return ""
@@ -156,7 +167,40 @@ def _normalize_id(raw_name):
         if s.startswith(prefix):
             s = s[len(prefix):]
             break
+    m = _SAP_CLAUDE_RE.match(s)
+    if m:
+        ver, fam, rest = m.group(1), m.group(2), m.group(3) or ""
+        if not ver.startswith("3"):  # claude-3-* ids are already Anthropic-style
+            s = f"claude-{fam}-{ver.replace('.', '-')}{rest}"
     return s
+
+
+def _version_suffix(version):
+    """SAP `version` values like "1", "001", "latest" are deployment
+    revisions, not model snapshots — only date snapshots (YYYYMMDD) become
+    part of the public id, as in "claude-haiku-4-5-20251001"."""
+    v = str(version or "").strip().lower().replace("-", "")
+    return v if re.fullmatch(r"20\d{6}", v) else ""
+
+
+def _to_unix(created_at):
+    """RFC-3339 'YYYY-MM-DDTHH:MM:SS(.fff)Z' -> unix seconds (0 if unparseable)."""
+    if not created_at:
+        return 0
+    try:
+        return calendar.timegm(time.strptime(str(created_at)[:19], "%Y-%m-%dT%H:%M:%S"))
+    except ValueError:
+        return 0
+
+
+def _display_from_id(model_id):
+    """'claude-haiku-5-5' -> 'Claude Haiku 5.5'; other ids title-cased."""
+    m = re.fullmatch(r"claude-(opus|sonnet|haiku|fable)-(\d+)(?:-(\d{1,2}))?(-\d{8})?", model_id or "")
+    if m:
+        ver = m.group(2) + (f".{m.group(3)}" if m.group(3) else "")
+        snap = f" ({m.group(4)[1:5]}-{m.group(4)[5:7]}-{m.group(4)[7:]})" if m.group(4) else ""
+        return f"Claude {m.group(1).capitalize()} {ver}{snap}"
+    return " ".join(p.capitalize() for p in model_id.split("-")) if model_id else "Unknown"
 
 
 def _family_of(model_id):
@@ -169,36 +213,40 @@ def _family_of(model_id):
 
 
 def _enrich(model_id, created_at=None):
-    """Turn a normalized model_id into a full Anthropic-format entry.
+    """Turn a normalized model_id into a full catalog entry.
+
+    The entry carries both Anthropic Models API fields (type, display_name,
+    created_at, max_input_tokens, max_tokens, capabilities) and OpenAI
+    /v1/models fields (object, created, owned_by), so apps that only speak
+    the OpenAI shape can discover models too. Each side ignores the other's
+    extra fields.
 
     Looks up the metadata table first; falls back to family-based defaults so
     a brand-new model SAP exposes still renders a well-formed entry.
     """
+    created_at = created_at or "1970-01-01T00:00:00Z"
     meta = _MODEL_META.get(model_id)
     if meta:
-        return {
-            "type": "model",
-            "id": model_id,
-            "display_name": meta["display"],
-            "created_at": created_at or "1970-01-01T00:00:00Z",
-            "max_input_tokens": meta["max_in"],
-            "max_tokens": meta["max_out"],
-            "capabilities": meta["caps"],
-        }
-    fam = _family_of(model_id)
-    caps = _HAIKU_CAPS if fam == "haiku" else _FULL_CAPS
-    # Pretty-ish display name from the raw id (e.g. "claude-foo-bar" -> "Claude Foo Bar").
-    display = " ".join(p.capitalize() for p in model_id.split("-")) if model_id else "Unknown"
+        display, max_in, max_out, caps = meta["display"], meta["max_in"], meta["max_out"], meta["caps"]
+    else:
+        fam = _family_of(model_id)
+        caps = _HAIKU_CAPS if fam == "haiku" else _FULL_CAPS
+        display = _display_from_id(model_id)
+        # Conservative defaults for an unknown model — clients that actually
+        # care should check the capability object rather than these numbers.
+        max_in, max_out = 200_000, 64_000
     return {
         "type": "model",
         "id": model_id,
         "display_name": display,
-        "created_at": created_at or "1970-01-01T00:00:00Z",
-        # Conservative defaults for an unknown model — clients that actually
-        # care should check the capability object rather than these numbers.
-        "max_input_tokens": 200_000,
-        "max_tokens": 64_000,
+        "created_at": created_at,
+        "max_input_tokens": max_in,
+        "max_tokens": max_out,
         "capabilities": caps,
+        # OpenAI-compatible fields
+        "object": "model",
+        "created": _to_unix(created_at),
+        "owned_by": "anthropic" if model_id.startswith("claude") else "sap-ai-core",
     }
 
 
@@ -256,21 +304,27 @@ def _fetch_from_sap():
     payload = resp.json()
     resources = payload.get("resources", []) if isinstance(payload, dict) else []
 
+    configured = None
+    if _ONLY_CONFIGURED:
+        from config import DEPLOYMENT_IDS
+        configured = set(DEPLOYMENT_IDS)
+
     # Group entries by normalized model id; keep the newest createdAt per id
     # (multiple deployments of the same model → one advertised entry).
     seen = {}
     for dep in resources:
-        if dep.get("status") != "RUNNING":
+        if not isinstance(dep, dict) or dep.get("status") != "RUNNING":
+            continue
+        if configured is not None and dep.get("id") not in configured:
             continue
         raw_name, version, created_at = _extract_model_from_deployment(dep)
         if not raw_name:
             continue
         model_id = _normalize_id(raw_name)
-        if version and version not in ("latest", ""):
-            # Append version as a suffix so pinned snapshots show up separately;
-            # skip when the id already ends with the version to avoid dup suffix.
-            if not model_id.endswith(version.lower()):
-                model_id = f"{model_id}-{version.lower()}"
+        suffix = _version_suffix(version)
+        if suffix and not model_id.endswith(suffix):
+            # Pinned date snapshots show up separately.
+            model_id = f"{model_id}-{suffix}"
         if not model_id:
             continue
         existing = seen.get(model_id)
