@@ -25,8 +25,16 @@
   "admin_token": "",
   "//require_auth": "true = reject all requests when no api_keys are configured (fail closed).",
   "require_auth": false,
+  "//stats_retention_days": "Delete usage_log rows older than N days; 0 = keep forever.",
   "stats_retention_days": 0,
+  "//auth_fail_limit": "Failed auth attempts per client IP per auth_fail_window seconds before 429; 0 = off.",
+  "auth_fail_limit": 20,
+  "auth_fail_window": 60,
+  "//sse_ping_interval": "Seconds of upstream silence before a keep-alive ping on streams; 0 = off.",
   "sse_ping_interval": 10,
+  "//sse_initial_padding": "Bytes of SSE comment padding at stream start; try 4096 if a corporate proxy buffers streams.",
   "sse_initial_padding": 0,
-  "max_request_body_mb": 32
+  "max_request_body_mb": 32,
+  "//log_level": "DEBUG / INFO / WARNING; defaults to INFO (DEBUG when verbose is true).",
+  "log_level": "INFO"
 }

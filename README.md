@@ -92,7 +92,7 @@ Edit `docker-compose.yml` and fill in your SAP AI Core credentials:
 | `SAP_DEPLOYMENT_ID` | Deployment ID(s), comma-separated for load balancing |
 | `SAP_DEPLOYMENT_ID_OPUS` / `_SONNET` / `_HAIKU` | Optional. Per-model deployment pools — when any is set, the proxy routes based on the client's `model` field (opus/sonnet/haiku keyword) instead of round-robining across `SAP_DEPLOYMENT_ID`. Unknown models fall back to `SAP_DEPLOYMENT_ID`. |
 | `SAP_RESOURCE_GROUP` | Resource group (default: `default`) |
-| `VERBOSE` | Enable detailed request/response logging (default: `false`) |
+| `VERBOSE` | Enable detailed request/response debug logging (default: `false`). **Logs prompt content** (clipped to ~8 KB per field); credentials headers are redacted. Leave off in production. |
 | `API_KEYS` | Optional: comma-separated API keys for client authentication. Values are hashed in memory and never persisted in plaintext. |
 | `ENABLE_STATS` | Optional: enable per-key usage tracking with SQLite (default: `false`) |
 | `ADMIN_TOKEN` | Required to use `/admin/*` endpoints. If unset, the admin API is disabled and returns 403. Use a long random value. |
@@ -122,10 +122,14 @@ cat > ./aicore-proxy/config.json << 'EOF'
   "//": "Or, for model-aware routing, replace the line above with a dict:",
   "//example": "\"sap_deployment_id\": {\"opus\": [\"opus-id-1\"], \"sonnet\": [\"sonnet-id-1\"], \"haiku\": [\"haiku-id-1\"]}",
   "api_keys": ["sk-key1", "sk-key2"],
-  "enable_stats": true
+  "enable_stats": true,
+  "admin_token": "<long-random-string>",
+  "require_auth": true
 }
 EOF
 ```
+
+Every env var in the table above has a lowercase config-file equivalent (`SSE_PING_INTERVAL` → `sse_ping_interval`, …); see `config.example.json`. Keep this file readable only by the container user — it holds the SAP client secret.
 
 - **Env vars take priority** over config file values
 - The `api_keys` field is **hot-reloaded** every 60s — change keys without restarting
@@ -144,7 +148,7 @@ The proxy listens on port **6655**.
 ```bash
 # Set the API base URL to point to your proxy
 export ANTHROPIC_BASE_URL=http://localhost:6655
-export ANTHROPIC_API_KEY=dummy  # any non-empty value works
+export ANTHROPIC_API_KEY=dummy  # any value if auth is disabled; otherwise a configured key
 
 claude
 ```
@@ -156,7 +160,7 @@ import anthropic
 
 client = anthropic.Anthropic(
     base_url="http://localhost:6655",
-    api_key="dummy",  # any non-empty value, auth is handled by the proxy
+    api_key="dummy",  # a configured proxy key when API key auth is enabled
 )
 
 # Non-streaming
@@ -208,7 +212,7 @@ curl -X POST http://localhost:6655/v1/messages/count_tokens \
 # {"input_tokens": 12}
 ```
 
-**Implementation note**: SAP AI Core / Bedrock does not expose a native pre-invocation token counter. The proxy issues a `max_tokens=1` upstream call and reads `usage.input_tokens` from the response, so **each `count_tokens` call costs 1 output token** on the underlying deployment. That's cheap (typically <$0.0001) but not free — usage is logged the same as a regular `/v1/messages` call so it shows up in `/admin/usage`.
+**Implementation note**: SAP AI Core / Bedrock does not expose a native pre-invocation token counter. The proxy issues a `max_tokens=1` upstream call and reads `usage.input_tokens` from the response, so **each `count_tokens` call costs 1 output token** on the underlying deployment. That's cheap (typically <$0.0001) but not free — each probe is logged in `/admin/usage` with `endpoint = "count_tokens"`, so it can be told apart from real traffic (`?group_by=endpoint`).
 
 Client-supplied `max_tokens`, `stream`, `temperature`, etc. are ignored: count_tokens has no generation semantics. Upstream errors (invalid `model`, tool schema issues, etc.) are surfaced verbatim with their original status code, so a 400 here means the same request would 400 against `/v1/messages` too — handy for validating a prompt before spending on a real call.
 
@@ -223,13 +227,49 @@ export ANTHROPIC_API_KEY=sk-key1  # must match a configured key
 claude
 ```
 
-Keys can be provided via `x-api-key` header or `Authorization: Bearer <key>` header.
+Keys can be provided via `x-api-key` header or `Authorization: Bearer <key>` header. Auth applies to `/v1/messages`, `/v1/messages/count_tokens`, `/v1/models*` and `/stats`; `/health` is public but only returns `status` / `has_token` without a key.
 
-If no keys are configured, auth is disabled (backward compatible).
+If no keys are configured, auth is disabled (backward compatible). Set `REQUIRE_AUTH=true` to reject all requests instead — recommended for any proxy reachable from the internet.
+
+**How keys are checked**
+
+- Keys from all three sources (env, config file, DB) are merged and refreshed every 60s.
+- Each request's key is looked up by an HMAC-SHA256 digest, which takes microseconds, so a flood of bogus keys can't monopolise the (single, gevent) worker. The stable identifier shown in the admin API and usage log (`key_hash`) is a PBKDF2-SHA256 hash computed only at key creation.
+- Use high-entropy keys: server-generated keys (`POST /admin/keys`) are `sk-` + 256 random bits, and custom keys passed to the admin API must be at least 32 characters.
+- **Fail closed**: if stats are enabled and the key DB has never been readable since startup, every request is rejected. A later read error keeps the last known key set.
+- **Brute-force limit**: after `AUTH_FAIL_LIMIT` (20) failures within `AUTH_FAIL_WINDOW` (60s) from one client IP, invalid keys get `429` with `Retry-After`. Valid keys are still accepted, so other users behind the same NAT aren't locked out. Admin-token failures are counted in a separate, stricter bucket: over the limit, every `/admin/*` request from that IP is refused. Counters are in memory, per worker.
+- **Client IP**: `CF-Connecting-IP` / `X-Forwarded-For` are honoured only when the direct peer is a loopback or private address (cloudflared, nginx, the docker bridge). If the proxy is exposed directly, the socket address is used, so the headers can't be spoofed.
+
+**Errors** use Anthropic's error shape (`{"type":"error","error":{"type":…,"message":…}}`): `401 authentication_error`, `429 rate_limit_error`, `413 request_too_large` (body over `MAX_REQUEST_BODY_MB`), `400 invalid_request_error` (malformed JSON), `502/504` (SAP unreachable/timeout). Upstream SAP errors are passed through with their original status. Every response carries a `request-id` header.
 
 ## Usage Statistics
 
-Enable with `ENABLE_STATS=true` to track per-key request counts and token usage in SQLite. The DB stores only `sha256(key)` and a short `key_prefix` for display — plaintext keys are never persisted.
+Enable with `ENABLE_STATS=true` to track per-key request counts and token usage in SQLite (`/etc/aicore-proxy/proxy.db`, override with `DB_PATH`). The DB never stores plaintext keys: `api_keys` holds the PBKDF2 `key_hash`, the HMAC lookup digest `key_fast`, and a masked `key_prefix` (at most 12 characters and never more than a third of the key).
+
+Each request — including failed auth, upstream errors and `count_tokens` probes — adds one `usage_log` row:
+
+| Column | Meaning |
+|---|---|
+| `timestamp` | UTC |
+| `key_hash`, `key_prefix` | caller identity (`invalid-key` for failed auth; `anonymous` when auth is off and no key was sent) |
+| `endpoint` | `messages` or `count_tokens` |
+| `model` | the `model` the client requested |
+| `deployment_id` | SAP deployment that served it |
+| `stream` | streaming or not |
+| `status_code`, `error_type` | outcome (see below) |
+| `stop_reason` | `end_turn`, `max_tokens`, `tool_use`, … |
+| `input_tokens`, `output_tokens`, `duration_ms` | usage and wall time |
+| `client_ip`, `user_agent`, `request_id` | for tracing; `request_id` matches the `request-id` response header and the access-log line |
+
+Old rows are kept forever unless `STATS_RETENTION_DAYS` is set.
+
+Independently of `ENABLE_STATS`, the proxy writes one access-log line per request to stdout, e.g.
+
+```
+2026-12-19 01:28:38+0800 INFO [proxy] req=req_f5bb… messages model=claude-haiku-4-5 stream=True status=200 dep=d47b… in=17 out=14 dur=2129ms key=dev-team#02e8a421 ip=203.0.113.9 stop=end_turn
+```
+
+Keys appear in the log only as `name#<first 8 hex chars of key_hash>`, never as key characters. Set `LOG_LEVEL=WARNING` to keep only problems.
 
 ### Admin API
 
@@ -245,7 +285,10 @@ curl -X POST http://localhost:6655/admin/keys \
 # {"key":"sk-...","key_hash":"...","key_prefix":"sk-abcdefgh…","name":"dev-team",
 #  "warning":"Store this key now — it will not be shown again."}
 
+# Custom keys (e.g. migrating an existing one): add "key": "<at least 32 chars>".
+
 # List keys — only masked prefixes are returned, never the raw key.
+# `fast_lookup: false` = a legacy key that hasn't been used since the upgrade (see below).
 curl -H "X-Admin-Token: $ADMIN" http://localhost:6655/admin/keys
 
 # Revoke a key — pass its key_hash (preferred) or the raw key (hashed locally).
@@ -281,7 +324,13 @@ Older proxy versions stored API keys and per-request logs in plaintext. On first
 
 ### Upgrading to the v3 schema
 
-On boot, new `usage_log` columns (model, endpoint, …) and `api_keys.key_fast` are added in place; existing rows are kept. Existing DB-managed keys keep working: the first request with each one is verified with the old PBKDF2 hash and its fast lookup digest is filled in automatically (`GET /admin/keys` shows `fast_lookup: true` afterwards).
+On boot, new `usage_log` columns (model, endpoint, …) and `api_keys.key_fast` are added in place; existing rows are kept. Existing DB-managed keys keep working: the first request with each one is verified with the old PBKDF2 hash (about 0.1–2 s, done off the event loop with at most two running at a time), and its fast lookup digest is filled in automatically, so `GET /admin/keys` shows `fast_lookup: true` afterwards. Legacy keys shorter than 32 characters never get a stored fast digest: they stay on the slow path (cached in memory) — rotate them to server-generated keys.
+
+Behaviour changes in this version:
+- `GET /stats` now requires a client key or the admin token.
+- `GET /health` returns only `status` / `has_token` to anonymous callers. Docker healthchecks are unaffected.
+- Streaming rows that used to be recorded as `200` regardless of outcome now record `499` / `502` / upstream error status.
+- `GET /admin/usage?group_by=day` now buckets by local time instead of UTC, and every row gains an `errors` count.
 
 ## Troubleshooting: streaming arrives all at once (e.g. PowerShell on Windows)
 
@@ -303,10 +352,21 @@ The proxy flushes each SSE event as soon as it arrives from SAP and sends `Cache
 docker build -t aicore-proxy .
 ```
 
+Dependencies are pinned in `requirements.txt`. CI runs the test suite on every push and pull request; images are pushed only from `master`, tagged `latest` and `sha-<commit>` (pin the latter for reproducible deploys).
+
+### Running the tests
+
+```bash
+pip install -r requirements.txt pytest
+python -m pytest -q
+```
+
 ## Limitations
 
 - **No web search** — Anthropic's built-in server-side tools (`web_search`, `text_editor`) are not supported by SAP AI Core / Bedrock. The proxy silently filters them out.
 - **No failover** — if a deployment returns an error, the proxy does not automatically retry on another deployment.
+- **Single worker state** — active-connection counts, the brute-force counters and the key cache live in process memory. Run one gunicorn worker (the default; gevent handles concurrency); with several workers each keeps its own counters.
+- **No per-key quotas** — usage is recorded but not enforced.
 
 ## License
 
