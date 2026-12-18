@@ -1057,6 +1057,8 @@ class TestCountTokensEndpoint:
 
 def _reset_key_state():
     with config._api_keys_lock:
+        config._verified.clear()
+        config._pbkdf2_memo.clear()
         config._fast_index = {}
         config._legacy_index = {}
         config._api_key_hashes = set()
@@ -1129,6 +1131,55 @@ class TestFastKeyAuth:
             with patch("config._pbkdf2", side_effect=AssertionError("slow path used")):
                 assert config.authenticate_api_key(self.LEGACY)
             assert config.authenticate_api_key("sk-wrong") is None
+
+
+class TestVerifiedCache:
+    def setup_method(self):
+        _reset_key_state()
+
+    def teardown_method(self):
+        _reset_key_state()
+
+    def test_second_lookup_skips_kdf(self):
+        with patch.dict(os.environ, {"API_KEYS": "sk-cache-key"}, clear=False), \
+                patch("config._load_config_file", return_value={}):
+            assert config.validate_api_key("sk-cache-key")
+            with patch("config.fast_key_digest", side_effect=AssertionError("hashed again")):
+                assert config.validate_api_key("sk-cache-key")
+
+    def test_removed_key_is_evicted_from_cache(self):
+        with patch("config._load_config_file", return_value={}):
+            with patch.dict(os.environ, {"API_KEYS": "sk-gone-key"}, clear=False):
+                assert config.validate_api_key("sk-gone-key")
+            with patch.dict(os.environ, {"API_KEYS": "sk-other-key"}, clear=False):
+                config.reset_api_keys_cache()
+                assert not config.validate_api_key("sk-gone-key")
+            assert "sk-gone-key" not in config._verified
+
+    def test_no_hashing_mode_only_uses_cache(self):
+        with patch.dict(os.environ, {"API_KEYS": "sk-k1"}, clear=False), \
+                patch("config._load_config_file", return_value={}):
+            config._refresh_api_keys(force=True)
+            with patch("config.fast_key_digest", side_effect=AssertionError("hashed")):
+                assert config.authenticate_api_key("sk-k1", allow_hashing=False) is None
+                assert config.authenticate_api_key("sk-bogus", allow_hashing=False) is None
+            assert config.validate_api_key("sk-k1")
+            with patch("config.fast_key_digest", side_effect=AssertionError("hashed")):
+                assert config.authenticate_api_key("sk-k1", allow_hashing=False)
+
+    def test_lookup_digest_is_pbkdf2_sha512(self):
+        import hashlib
+        expected = hashlib.pbkdf2_hmac("sha512", b"sk-x", config._FAST_KEY, 1024, dklen=64).hex()
+        assert config.fast_key_digest("sk-x") == expected
+
+    def test_health_wrong_key_counts_as_failure(self):
+        app_module.app.config["TESTING"] = True
+        with app_module.app.test_client() as c, \
+                patch("app.auth_enabled", return_value=True), \
+                patch("app.authenticate_api_key", return_value=None):
+            for _ in range(3):
+                assert set(c.get("/health", headers={"x-api-key": "bad"}).get_json()) == {"status", "has_token"}
+        assert len(app_module._auth_failures[("client", "127.0.0.1")]) == 3
 
 
 class TestFailClosed:
@@ -1213,7 +1264,7 @@ class TestHardenedEndpoints:
         assert codes[0] == 401
         assert codes[-1] == 429
         # Once blocked, verification runs without the slow path.
-        assert mock_authn.call_args.kwargs.get("allow_slow") is False
+        assert mock_authn.call_args.kwargs.get("allow_hashing") is False
 
     @patch("app.auth_enabled", return_value=True)
     def test_blocked_ip_still_accepts_valid_key(self, mock_auth, client):
