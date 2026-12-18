@@ -587,16 +587,18 @@ import models as models_module
 def _fake_sap_deployments(*model_specs):
     """Build a mock GET /v2/lm/deployments payload.
 
-    Each spec is (raw_model_name, version, status, created_at). Version and
-    created_at may be None.
+    Each spec is (raw_model_name, version, status, created_at[, deployment_id]).
+    Version and created_at may be None.
     """
     resources = []
-    for name, version, status, created_at in model_specs:
+    for spec in model_specs:
+        name, version, status, created_at = spec[:4]
+        dep_id = spec[4] if len(spec) > 4 else f"dep-{name}"
         model_block = {"name": name}
         if version:
             model_block["version"] = version
         resources.append({
-            "id": f"dep-{name}",
+            "id": dep_id,
             "status": status,
             "createdAt": created_at,
             "details": {
@@ -604,6 +606,14 @@ def _fake_sap_deployments(*model_specs):
             },
         })
     return {"count": len(resources), "resources": resources}
+
+
+@pytest.fixture(autouse=True)
+def _list_all_fake_deployments():
+    """Most fakes use deployment ids that aren't in SAP_DEPLOYMENT_ID; tests
+    for the configured-only filter re-enable it explicitly."""
+    with patch.object(models_module, "_ONLY_CONFIGURED", False):
+        yield
 
 
 def _reset_models_cache():
@@ -619,7 +629,7 @@ class TestModelsUnit:
     """Unit tests for the model-name normalizer and deployment extractor."""
 
     def test_normalize_strips_anthropic_double_dash(self):
-        assert models_module._normalize_id("anthropic--claude-4.6-opus") == "claude-4.6-opus"
+        assert models_module._normalize_id("anthropic--claude-4.6-opus") == "claude-opus-4-6"
 
     def test_normalize_strips_bedrock_dot_prefix(self):
         assert models_module._normalize_id("anthropic.claude-3-5-sonnet-20240620") == "claude-3-5-sonnet-20240620"
@@ -1411,3 +1421,97 @@ class TestUsageLogSchema:
             assert "date" in by_model["haiku"]
             assert client.get("/admin/usage?group_by=evil").status_code == 400
             assert client.get("/admin/usage?days=-5").status_code == 400
+
+
+# ---------------------------------------------------------------------------
+# Models catalog: SAP naming, configured-only filter, OpenAI compatibility
+# ---------------------------------------------------------------------------
+
+class TestModelsCompat:
+    @pytest.fixture
+    def client(self):
+        app_module.app.config["TESTING"] = True
+        with app_module.app.test_client() as c:
+            yield c
+
+    def setup_method(self):
+        _reset_models_cache()
+
+    def test_sap_dotted_names_become_anthropic_ids(self):
+        n = models_module._normalize_id
+        assert n("anthropic--claude-5.5-opus") == "claude-opus-5-5"
+        assert n("anthropic--claude-4.5-haiku") == "claude-haiku-4-5"
+        assert n("anthropic--claude-4-sonnet") == "claude-sonnet-4"
+        assert n("anthropic--claude-3.7-sonnet") == "claude-3.7-sonnet"  # 3.x left alone
+        assert n("anthropic.claude-3-5-sonnet-20240620") == "claude-3-5-sonnet-20240620"
+        assert n("gpt-5") == "gpt-5"
+
+    def test_revision_versions_are_not_suffixed(self):
+        assert models_module._version_suffix("1") == ""
+        assert models_module._version_suffix("001") == ""
+        assert models_module._version_suffix("latest") == ""
+        assert models_module._version_suffix("20251001") == "20251001"
+        assert models_module._version_suffix("2025-10-01") == "20251001"
+
+    def test_display_name_for_unknown_new_model(self):
+        assert models_module._enrich("claude-haiku-5-5")["display_name"] == "Claude Haiku 5.5"
+
+    @patch("proxy._api_session")
+    @patch("proxy.get_token", return_value="fake-token")
+    def test_only_configured_deployments_listed(self, mock_token, mock_session):
+        """Mirrors the real SAP payload: Claude deployments with version "1"
+        plus GPT/Gemini/orchestration deployments the proxy doesn't route to."""
+        mock_resp = MagicMock(status_code=200)
+        mock_resp.json.return_value = _fake_sap_deployments(
+            ("anthropic--claude-5.5-opus", "1", "RUNNING", "2026-12-18T12:42:57Z", "dep-a"),
+            ("anthropic--claude-5.5-sonnet", "1", "RUNNING", "2026-12-18T12:42:55Z", "dep-b"),
+            ("anthropic--claude-5.5-haiku", "1", "RUNNING", "2026-12-18T12:43:00Z", "dep-c"),
+            ("gpt-5", "latest", "RUNNING", "2026-03-06T09:29:16Z", "dep-gpt"),
+            ("anthropic--claude-4.7-opus", "1", "RUNNING", "2026-06-04T08:47:09Z", "dep-other"),
+        )
+        mock_resp.json.return_value["resources"].append({"id": "dep-orch", "status": "RUNNING"})
+        mock_session.get.return_value = mock_resp
+        with patch.object(models_module, "_ONLY_CONFIGURED", True):
+            ids = [m["id"] for m in models_module._fetch_from_sap()]
+        assert ids == ["claude-haiku-5-5", "claude-opus-5-5", "claude-sonnet-5-5"]
+
+    def _preload(self, ids):
+        with models_module._cache_lock:
+            models_module._cache["models"] = [models_module._enrich(i, "2026-12-18T12:42:57Z") for i in ids]
+            models_module._cache["fetched_at"] = time.time()
+            models_module._cache["source"] = "sap"
+
+    @patch("app.auth_enabled", return_value=False)
+    def test_response_is_openai_and_anthropic_compatible(self, mock_auth, client):
+        self._preload(["claude-opus-5-5", "claude-haiku-4-5"])
+        data = client.get("/v1/models").get_json()
+        assert data["object"] == "list"
+        assert {"data", "has_more", "first_id", "last_id"} <= set(data)
+        m = data["data"][0]
+        assert m["object"] == "model" and m["owned_by"] == "anthropic"
+        assert m["created"] == 1797597777
+        assert m["type"] == "model" and m["display_name"] == "Claude Opus 5.5"
+
+    @patch("app.auth_enabled", return_value=False)
+    def test_alias_paths(self, mock_auth, client):
+        self._preload(["claude-opus-5-5"])
+        for p in ("/models", "/models/", "/v1/models/"):
+            r = client.get(p)
+            assert r.status_code == 200, p
+            assert r.get_json()["data"][0]["id"] == "claude-opus-5-5"
+        assert client.get("/models/claude-opus-5-5").get_json()["id"] == "claude-opus-5-5"
+        assert client.get("/v1/models/claude-opus-5-5/").status_code == 200
+
+    @patch("app.auth_enabled", return_value=False)
+    def test_default_returns_all_models(self, mock_auth, client):
+        self._preload([f"claude-opus-{i}" for i in range(30)])
+        data = client.get("/models").get_json()
+        assert len(data["data"]) == 30 and data["has_more"] is False
+
+    @patch("app.auth_enabled", return_value=True)
+    @patch("app.authenticate_api_key", return_value=_TEST_IDENT)
+    def test_openai_style_bearer_auth(self, mock_authn, mock_auth, client):
+        self._preload(["claude-opus-5-5"])
+        r = client.get("/models", headers={"Authorization": "Bearer sk-x"})
+        assert r.status_code == 200
+        assert mock_authn.call_args.args[0] == "sk-x"

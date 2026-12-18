@@ -31,7 +31,7 @@ SAP AI Core (Claude model)
 - **Structured access log** — one timestamped line per request on stdout (`req=… model=… status=… in=… out=… dur=…`), and every response carries a `request-id` header to correlate with it
 - **Admin API** — manage API keys and query usage stats via REST endpoints (requires `ENABLE_STATS=true` **and** a configured `ADMIN_TOKEN`)
 - **Health check & stats endpoints** — `GET /health` for Docker healthcheck (unauthenticated callers only see `status`/`has_token`; send a client key or admin token for details), `GET /stats` for deployment active connections (requires a key)
-- **Live models catalog** — `GET /v1/models` and `GET /v1/models/{id}` return the same shape as Anthropic's own Models API (with cursor pagination). The list is built by calling SAP AI Core's `GET /v2/lm/deployments` and reading each RUNNING deployment's `details.resources.backend_details.model` — no hard-coded catalog. Results are cached for 60s (tunable via `MODELS_CACHE_TTL`)
+- **Live models catalog** — `GET /v1/models` (also `/models`) and `GET /v1/models/{id}` return Anthropic's Models API shape plus OpenAI-compatible fields, so both kinds of apps can discover models. The list is built by calling SAP AI Core's `GET /v2/lm/deployments` and reading each RUNNING deployment's `details.resources.backend_details.model` — no hard-coded catalog. Results are cached for 60s (tunable via `MODELS_CACHE_TTL`)
 - **Token counting** — `POST /v1/messages/count_tokens` implements Anthropic's standard [Token Count API](https://platform.claude.com/docs/en/api/messages/count_tokens) shape (`{"input_tokens": <n>}`). SAP has no native pre-invocation counter, so each call issues a `max_tokens=1` upstream probe (cost: 1 output token per call)
 
 ## Quick Start
@@ -184,18 +184,32 @@ with client.messages.stream(
 
 Beyond `/v1/messages`, two more standard Anthropic endpoints are proxied so existing clients and SDKs work without special-casing this proxy. Both are auth-gated the same way as `/v1/messages` — if `API_KEYS` is set, missing/invalid keys return `401` with the same `{"type":"error","error":{...}}` shape.
 
-### `GET /v1/models` — list available models
+### `GET /v1/models` (also `/models`) — list available models
 
-Lists the models this proxy can actually reach, built by calling SAP AI Core's `GET /v2/lm/deployments` and extracting `details.resources.backend_details.model.{name,version}` from each **RUNNING** deployment. Non-running deployments are skipped; duplicates (same model in multiple deployments) collapse to a single entry with the newest `createdAt`.
+Lists the models this proxy can actually reach. The list comes from SAP AI Core's `GET /v2/lm/deployments`: the proxy reads `details.resources.backend_details.model.{name,version}` from each **RUNNING** deployment that is configured in `SAP_DEPLOYMENT_ID*`. Other deployments in the same resource group (GPT, Gemini, embeddings, orchestration, …) can't be reached through `/v1/messages` and are left out; set `MODELS_ALL_DEPLOYMENTS=true` to list every RUNNING deployment anyway. Duplicates (same model in several deployments) collapse to one entry with the newest `createdAt`.
 
-The response mirrors the [Anthropic Models API](https://platform.claude.com/docs/en/api/models/list): `data[]` entries with `type/id/display_name/created_at/max_input_tokens/max_tokens/capabilities`, plus `first_id`, `last_id`, `has_more`. Supports `?limit=1..1000` (default 20) and `?after_id` / `?before_id` cursor pagination. Use `GET /v1/models/<model_id>` to fetch one entry (404 if not deployed).
+**Compatible with both Anthropic and OpenAI clients.** The response follows the [Anthropic Models API](https://platform.claude.com/docs/en/api/models/list) (`type/id/display_name/created_at/max_input_tokens/max_tokens/capabilities`, plus `first_id`, `last_id`, `has_more`). It also includes the [OpenAI `/v1/models`](https://platform.openai.com/docs/api-reference/models/list) fields (`"object": "list"` at the top, and `object`, `created` as Unix seconds, `owned_by` on each entry). Each kind of client ignores the other's fields.
+- The same endpoint is served at `/v1/models`, `/models`, and both with a trailing slash. That covers apps whose base URL has `/v1` and apps whose base URL doesn't.
+- Auth works with either `x-api-key: <key>` or `Authorization: Bearer <key>`.
+- All models come back in one page by default. Anthropic-style `?limit=1..1000` and `?after_id` / `?before_id` cursor pagination still work.
+- `GET /v1/models/<model_id>` (or `/models/<model_id>`) returns one entry, or 404 if it isn't deployed.
 
 ```bash
 curl http://localhost:6655/v1/models -H "x-api-key: $KEY"
+curl http://localhost:6655/models -H "Authorization: Bearer $KEY"
 curl http://localhost:6655/v1/models/claude-opus-5-5 -H "x-api-key: $KEY"
 ```
 
-**Naming**: SAP model names like `anthropic--claude-opus-5-5` are normalized to the public Anthropic IDs (`claude-opus-5-5`) so clients can send them straight into `/v1/messages` without transformation. When SAP reports a pinned `version`, it's appended as a suffix (`claude-haiku-4-5-20251001`); `version: "latest"` is ignored.
+```json
+{"object": "list", "data": [{"id": "claude-opus-5-5", "object": "model", "created": 1797597777,
+  "owned_by": "anthropic", "type": "model", "display_name": "Claude Opus 5.5",
+  "created_at": "2026-12-18T12:42:57Z", "max_input_tokens": 1000000, "max_tokens": 128000,
+  "capabilities": {"…": "…"}}], "has_more": false, "first_id": "claude-opus-5-5", "last_id": "claude-opus-5-5"}
+```
+
+**Third-party apps**: this proxy speaks the **Anthropic Messages API** (`/v1/messages`), not OpenAI's `/v1/chat/completions`. In apps such as Cherry Studio, Chatbox, LobeChat or Open WebUI, add it as an **Anthropic / Claude** provider: base URL `https://your-proxy` (or `https://your-proxy/v1`, depending on the app) and your proxy key. Model discovery uses `/v1/models` or `/models`, and both work.
+
+**Naming**: SAP names like `anthropic--claude-5.5-opus` are normalized to the public Anthropic IDs (`claude-opus-5-5`), so clients can send them straight into `/v1/messages`. The dotted version is moved after the family and dashed. SAP `version` values such as `1`, `001` or `latest` are deployment revisions and are dropped; only date snapshots are appended (`claude-haiku-4-5-20251001`). In model-aware routing mode, any ID containing `opus` / `sonnet` / `haiku` routes to that pool.
 
 **Caching**: results are cached for 60s to avoid hammering the deployments endpoint. Tune with `MODELS_CACHE_TTL=<seconds>`. To force a refetch right after adding or removing a deployment in SAP, call `POST /admin/models/refresh` (see [Admin API](#admin-api)).
 
